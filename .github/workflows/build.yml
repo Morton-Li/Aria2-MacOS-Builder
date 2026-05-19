@@ -1,0 +1,131 @@
+name: Build aria2 macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      aria2_version:
+        description: "aria2 version, for example 1.37.0. Leave empty for latest release."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-version:
+    name: Resolve aria2 version
+    runs-on: ubuntu-latest
+    outputs:
+      aria2_version: ${{ steps.resolve.outputs.aria2_version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+
+    steps:
+      - name: Resolve aria2 version
+        id: resolve
+        env:
+          INPUT_ARIA2_VERSION: ${{ inputs.aria2_version }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          version="$INPUT_ARIA2_VERSION"
+          if [[ -z "$version" ]]; then
+            latest_json="$(curl -fsSL \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              https://api.github.com/repos/aria2/aria2/releases/latest || true)"
+            tag="$(printf '%s\n' "$latest_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+            if [[ -z "$tag" ]]; then
+              tag="$(git ls-remote --tags --refs https://github.com/aria2/aria2.git 'refs/tags/release-*' |
+                sed -n 's|.*refs/tags/release-||p' |
+                sort -t. -k1,1n -k2,2n -k3,3n |
+                tail -n 1)"
+            fi
+            version="${tag#release-}"
+          fi
+
+          if [[ -z "$version" ]]; then
+            echo "failed to resolve aria2 version" >&2
+            exit 1
+          fi
+
+          release_tag="release-$version"
+          release_status="$(curl -fsS -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${release_tag}" || true)"
+
+          should_build="true"
+          if [[ "$release_status" == "200" ]]; then
+            should_build="false"
+            echo "Release ${release_tag} already exists. Skipping build and publish."
+          elif [[ "$release_status" != "404" ]]; then
+            echo "failed to check existing release ${release_tag}; GitHub API status: ${release_status}" >&2
+            exit 1
+          fi
+
+          echo "aria2_version=$version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+          echo "Resolved aria2 version: $version"
+          echo "Release tag: $release_tag"
+          echo "Should build: $should_build"
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: resolve-version
+    if: needs.resolve-version.outputs.should_build == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: macos-15-intel
+            deployment_target: "10.15"
+          - arch: arm64
+            runner: macos-15
+            deployment_target: "11.0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Build aria2c
+        env:
+          ARCH: ${{ matrix.arch }}
+          ARIA2_VERSION: ${{ needs.resolve-version.outputs.aria2_version }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+        run: ./scripts/build-aria2-macos.sh
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: aria2c-macos-${{ matrix.arch }}
+          path: |
+            dist/aria2c-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish release
+    needs:
+      - resolve-version
+      - build
+    if: needs.resolve-version.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: aria2c-macos-*
+          path: dist
+          merge-multiple: true
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.release_tag }}
+          name: aria2 ${{ needs.resolve-version.outputs.aria2_version }}
+          files: dist/*
